@@ -208,6 +208,9 @@ def main():
     p.add_argument('--native', action='store_true',
                    help='no resize, no crop (official GANGen protocol); batch size forced to 1; '
                         'aborts if any side is not divisible by 2 (fixed NPR) or 4 (adaptive/other archs)')
+    p.add_argument('--skip_invalid', action='store_true',
+                   help='with --native: skip (and list) subsets that contain a side not divisible by the multiple the model '
+                        'requires, instead of aborting')
     p.add_argument('--arch', choices=['npr', 'hybrid', 'hsf'], default='npr',
                    help='npr: plain NPR checkpoint; hybrid: HybridNPRDetector checkpoint; '
                         'hsf: HybridSpatialFrequencyModel (Deepfake-Detect-baseline repo)')
@@ -251,8 +254,14 @@ def main():
         if not os.path.isdir(sd):
             print(f'[skip] {s}: not found')
             continue
-        r = evaluate_subset(model, device, sd, args.batch_size, args.num_workers, args.center_crop,
-                            args.native, multiple, args.save_scores)
+        try:
+            r = evaluate_subset(model, device, sd, args.batch_size, args.num_workers, args.center_crop,
+                                args.native, multiple, args.save_scores)
+        except ValueError as e:
+            if not (args.native and args.skip_invalid):
+                raise
+            print(f'[skip] {s}: {e}')
+            continue
         if r is None:
             print(f'[skip] {s}: no images')
             continue
