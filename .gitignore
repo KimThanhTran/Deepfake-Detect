@@ -29,3 +29,6 @@ kaggle_upload/
 # VSCode and environment
 .vscode/
 .env
+
+# bản của giảng viên (file lớn, không đưa lên repo)
+edited by teacher/
