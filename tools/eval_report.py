@@ -3,8 +3,12 @@ Evaluate an NPR checkpoint on ForenSynths-style test sets and produce a full
 metrics report: accuracy, real/fake accuracy, AP, ROC-AUC, and confusion
 matrices (CSV + PNG figures) suitable for a paper.
 
-Protocol matches the official NPR test.py for ForenSynths:
-Resize (256, 256) bilinear, no crop, ImageNet normalization.
+Default protocol (ForenSynths): Resize (256, 256) bilinear, no crop, ImageNet
+normalization. With --native the images are fed at their decoded size (no
+resize, no crop), as the official NPR test.py does for GANGen; batch size is 1
+and any image whose sides are not divisible by 2 (fixed NPR) or 4 (adaptive and
+other archs) aborts the run before inference. Nothing is cropped or padded.
+--save_scores also writes the raw logit, size and decoded-pixel hash per image.
 
 Usage (inside the train container):
     python tools/eval_report.py --model_path weights/NPR.pth \
@@ -14,6 +18,7 @@ Usage (inside the train container):
 import os
 import sys
 import csv
+import hashlib
 import argparse
 
 import numpy as np
@@ -59,9 +64,10 @@ def collect_samples(subset_dir):
 
 
 class ListDataset(Dataset):
-    def __init__(self, samples, transform):
+    def __init__(self, samples, transform, hash_pixels=False):
         self.samples = samples
         self.transform = transform
+        self.hash_pixels = hash_pixels
 
     def __len__(self):
         return len(self.samples)
@@ -69,14 +75,34 @@ class ListDataset(Dataset):
     def __getitem__(self, idx):
         path, label = self.samples[idx]
         img = Image.open(path).convert('RGB')
-        return self.transform(img), label
+        w, h = img.size
+        digest = hashlib.sha256(img.tobytes()).hexdigest() if self.hash_pixels else ''
+        return self.transform(img), label, w, h, digest
 
 
-def evaluate_subset(model, device, subset_dir, batch_size, num_workers, center_crop=0):
+def check_native_sizes(samples, multiple):
+    """Raise listing every image whose sides are not divisible by `multiple`."""
+    bad = []
+    for path, _ in samples:
+        with Image.open(path) as im:
+            w, h = im.size
+        if w % multiple or h % multiple:
+            bad.append(f'{path} ({w}x{h})')
+    if bad:
+        raise ValueError(f'{len(bad)} image(s) not divisible by {multiple} for native input, e.g.: '
+                         + '; '.join(bad[:5]))
+
+
+def evaluate_subset(model, device, subset_dir, batch_size, num_workers, center_crop=0,
+                    native=False, multiple=2, hash_pixels=False):
     samples = collect_samples(subset_dir)
     if not samples:
         return None
-    steps = [transforms.Resize((256, 256))]
+    if native:
+        check_native_sizes(samples, multiple)
+        steps = []
+    else:
+        steps = [transforms.Resize((256, 256))]
     if center_crop:
         steps.append(transforms.CenterCrop(center_crop))
     steps += [
@@ -84,19 +110,23 @@ def evaluate_subset(model, device, subset_dir, batch_size, num_workers, center_c
         transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
     ]
     tf = transforms.Compose(steps)
-    loader = DataLoader(ListDataset(samples, tf), batch_size=batch_size,
+    # native images differ in size, so they cannot be stacked into a batch
+    loader = DataLoader(ListDataset(samples, tf, hash_pixels), batch_size=1 if native else batch_size,
                         shuffle=False, num_workers=num_workers)
-    y_true, y_score = [], []
+    y_true, y_score, logits, dims, hashes = [], [], [], [], []
     with torch.no_grad():
-        for imgs, labels in loader:
-            probs = torch.sigmoid(model(imgs.to(device))).flatten().cpu().numpy()
-            y_score.extend(probs.tolist())
+        for imgs, labels, ws, hs, digests in loader:
+            out = model(imgs.to(device)).flatten()
+            logits.extend(out.cpu().numpy().tolist())
+            y_score.extend(torch.sigmoid(out).cpu().numpy().tolist())
             y_true.extend(labels.numpy().tolist())
+            dims.extend(zip(ws.tolist(), hs.tolist()))
+            hashes.extend(digests)
     y_true = np.array(y_true)
     y_score = np.array(y_score)
     row = metrics_row(y_true, y_score)
-    row['_scores'] = [(os.path.relpath(p, subset_dir).replace(os.sep, '/'), l, s)
-                      for (p, l), s in zip(samples, y_score)]
+    row['_scores'] = [(os.path.relpath(p, subset_dir).replace(os.sep, '/'), l, s, lg, w, h, d)
+                      for (p, l), s, lg, (w, h), d in zip(samples, y_score, logits, dims, hashes)]
     return row
 
 
@@ -175,14 +205,20 @@ def main():
     p.add_argument('--label', default=None, help='model label used in figures')
     p.add_argument('--center_crop', type=int, default=0,
                    help='center-crop size after resize (e.g. 224 to match a model trained on crops); 0 = off')
+    p.add_argument('--native', action='store_true',
+                   help='no resize, no crop (official GANGen protocol); batch size forced to 1; '
+                        'aborts if any side is not divisible by 2 (fixed NPR) or 4 (adaptive/other archs)')
     p.add_argument('--arch', choices=['npr', 'hybrid', 'hsf'], default='npr',
                    help='npr: plain NPR checkpoint; hybrid: HybridNPRDetector checkpoint; '
                         'hsf: HybridSpatialFrequencyModel (Deepfake-Detect-baseline repo)')
     p.add_argument('--spatial_model_path', default='weights/NPR.pth',
                    help='spatial NPR checkpoint used to construct the hybrid model')
     p.add_argument('--save_scores', action='store_true',
-                   help='also write per-image fake probabilities to scores.csv (input for tools/fuse_scores.py)')
+                   help='also write per-image fake probabilities, raw logits, size and decoded-pixel '
+                        'hash to scores.csv (input for tools/fuse_scores.py)')
     args = p.parse_args()
+    if args.native and args.center_crop:
+        p.error('--native and --center_crop are mutually exclusive')
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     if args.arch == 'hybrid':
@@ -201,7 +237,9 @@ def main():
         model, adaptive = build_npr_model(args.model_path)
     model.to(device).eval()
     label = args.label or os.path.basename(args.model_path)
-    print(f'Model: {args.model_path} (adaptive_npr={adaptive}) on {device}')
+    multiple = 4 if adaptive or args.arch != 'npr' else 2
+    print(f'Model: {args.model_path} (adaptive_npr={adaptive}) on {device}; '
+          f'input={"native" if args.native else "resize256"}')
 
     subsets = args.subsets or sorted(
         d for d in os.listdir(args.dataroot) if os.path.isdir(os.path.join(args.dataroot, d)))
@@ -213,7 +251,8 @@ def main():
         if not os.path.isdir(sd):
             print(f'[skip] {s}: not found')
             continue
-        r = evaluate_subset(model, device, sd, args.batch_size, args.num_workers, args.center_crop)
+        r = evaluate_subset(model, device, sd, args.batch_size, args.num_workers, args.center_crop,
+                            args.native, multiple, args.save_scores)
         if r is None:
             print(f'[skip] {s}: no images')
             continue
@@ -232,10 +271,10 @@ def main():
         scores_path = os.path.join(args.out_dir, 'scores.csv')
         with open(scores_path, 'w', newline='') as f:
             w = csv.writer(f)
-            w.writerow(['subset', 'relpath', 'label', 'score'])
+            w.writerow(['subset', 'relpath', 'label', 'score', 'logit', 'width', 'height', 'sha256'])
             for s, r in rows.items():
-                for relpath, lab, score in r['_scores']:
-                    w.writerow([s, relpath, int(lab), f'{score:.9g}'])
+                for relpath, lab, score, logit, wd, ht, digest in r['_scores']:
+                    w.writerow([s, relpath, int(lab), f'{score:.9g}', f'{logit:.9g}', wd, ht, digest])
         print(f'Saved {scores_path}')
 
 
