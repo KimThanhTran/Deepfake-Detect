@@ -9,6 +9,7 @@ not divisible by 2 or 4 and have no native result).
 
 Usage (inside the train container):
     python tools/native_vs_resize_bench.py Diffusion1kStep
+    python tools/native_vs_resize_bench.py DiffusionForensics -crop4   # native scores from run_native_crop_df.sh
 """
 import os, sys, csv, json
 from collections import defaultdict
@@ -21,8 +22,8 @@ from tools.native_vs_resize import read, logit_clip, per_subset
 MODELS = ('NPR', 'npr_adaptive_aug', 'adaptive_only')
 
 
-def main(bench):
-    nat = {m: read(f'results/native_scores/{m}_{bench}/scores.csv', 'logit') for m in MODELS}
+def main(bench, suffix=''):
+    nat = {m: read(f'results/native_scores/{m}_{bench}{suffix}/scores.csv', 'logit') for m in MODELS}
     subs_per = {m: {k[0] for k in nat[m]} for m in MODELS}
     common = sorted(set.intersection(*subs_per.values()))
     all_native = sorted(set.union(*subs_per.values()))
@@ -80,9 +81,9 @@ def main(bench):
     for r, (p, k) in enumerate(ps):
         out['mcnemar_unique'][k]['p_holm'] = min(1.0, p * (len(ps) - r))
     os.makedirs('results/native_scores', exist_ok=True)
-    json.dump(out, open(f'results/native_scores/native_vs_resize_{bench}.json', 'w'), indent=1)
+    json.dump(out, open(f'results/native_scores/native_vs_resize_{bench}{suffix}.json', 'w'), indent=1)
     print(json.dumps(out, indent=1))
 
 
 if __name__ == '__main__':
-    main(sys.argv[1])
+    main(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else '')

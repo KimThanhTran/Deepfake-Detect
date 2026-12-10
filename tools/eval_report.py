@@ -93,14 +93,27 @@ def check_native_sizes(samples, multiple):
                          + '; '.join(bad[:5]))
 
 
+class CropToMultiple:
+    """Center-crop each side down to the nearest multiple of m (at most m-1 pixels removed per side)."""
+    def __init__(self, m):
+        self.m = m
+
+    def __call__(self, img):
+        w, h = img.size
+        return transforms.functional.center_crop(img, [h // self.m * self.m, w // self.m * self.m])
+
+
 def evaluate_subset(model, device, subset_dir, batch_size, num_workers, center_crop=0,
-                    native=False, multiple=2, hash_pixels=False):
+                    native=False, multiple=2, hash_pixels=False, crop_multiple=0):
     samples = collect_samples(subset_dir)
     if not samples:
         return None
     if native:
-        check_native_sizes(samples, multiple)
-        steps = []
+        if crop_multiple:
+            steps = [CropToMultiple(crop_multiple)]
+        else:
+            check_native_sizes(samples, multiple)
+            steps = []
     else:
         steps = [transforms.Resize((256, 256))]
     if center_crop:
@@ -211,6 +224,10 @@ def main():
     p.add_argument('--skip_invalid', action='store_true',
                    help='with --native: skip (and list) subsets that contain a side not divisible by the multiple the model '
                         'requires, instead of aborting')
+    p.add_argument('--native_crop_multiple', type=int, default=0,
+                   help='with --native: instead of requiring divisible sides, center-crop each side down to the nearest '
+                        'multiple of this value (use 4 for every model so fused scores see the same pixels). '
+                        'Not the official protocol: removes up to m-1 pixels per side')
     p.add_argument('--arch', choices=['npr', 'hybrid', 'hsf'], default='npr',
                    help='npr: plain NPR checkpoint; hybrid: HybridNPRDetector checkpoint; '
                         'hsf: HybridSpatialFrequencyModel (Deepfake-Detect-baseline repo)')
@@ -222,6 +239,10 @@ def main():
     args = p.parse_args()
     if args.native and args.center_crop:
         p.error('--native and --center_crop are mutually exclusive')
+    if args.native_crop_multiple and not args.native:
+        p.error('--native_crop_multiple requires --native')
+    if args.native_crop_multiple and args.native_crop_multiple % (4 if args.arch != 'npr' else 2):
+        p.error('--native_crop_multiple must be a multiple of the model requirement (use 4)')
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     if args.arch == 'hybrid':
@@ -256,7 +277,7 @@ def main():
             continue
         try:
             r = evaluate_subset(model, device, sd, args.batch_size, args.num_workers, args.center_crop,
-                                args.native, multiple, args.save_scores)
+                                args.native, multiple, args.save_scores, args.native_crop_multiple)
         except ValueError as e:
             if not (args.native and args.skip_invalid):
                 raise
