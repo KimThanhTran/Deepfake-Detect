@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Resumable native-size (no resize, no crop) evaluation of one checkpoint on the four non-GANGen benchmarks.
+# Resumable native-size (no resize, no crop) evaluation of one checkpoint on GANGen and three other benchmarks (DiffusionForensics has odd sides everywhere: see run_native_crop_df.sh).
 # Subsets with a side not divisible by the model's required multiple are skipped and listed in the log.
 # Run inside the train container:  bash tools/run_native_suite.sh NPR   (or npr_adaptive_aug / adaptive_only)
 set -u
@@ -8,11 +8,11 @@ MODEL=${1:?usage: run_native_suite.sh <weights name without .pth>}
 declare -A ROOTS=(
   [Diffusion1kStep]=dataset/Diffusion1kStep/Diffusion1kStep
   [UniversalFakeDetect]=dataset/UniversalFakeDetect/UniversalFakeDetect
-  [DiffusionForensics]=dataset/DiffusionForensics/DiffusionForensics
+  [GANGen-Detection]=dataset/GANGen-Detection/GANGen-Detection
   [ForenSynths-test]=dataset/ForenSynths/ForenSynths/test
 )
 mkdir -p results/native_scores
-for ds in Diffusion1kStep UniversalFakeDetect DiffusionForensics ForenSynths-test; do
+for ds in GANGen-Detection Diffusion1kStep UniversalFakeDetect ForenSynths-test; do
   out="results/native_scores/${MODEL}_$ds"
   if [ -f "$out/scores.csv" ]; then echo "skip $out"; continue; fi
   echo "$(date '+%F %T') start $out"
